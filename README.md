@@ -49,57 +49,27 @@ Working mode = `try`.
 
 ## Patches on `Extensions.dll`
 
-32-bit PE, preferred base `0x10000000`. Offsets are for **this** Ascension build — a launcher update can move them.
+`apply_patch.py` does **not** hardcode file offsets / RVAs anymore. It resolves sites by:
 
-### 1) Rename the Discord import
+| What | How it’s found |
+|---|---|
+| Discord import name | string `discord_game_sdk.dll` → `discord_sdk_skip.dll` (same length) |
+| Discord init early-out | signature `8B 75 18 85 F6 75 15 8D 46 04` → `33 F6 90 …` |
+| Worker thread procs | walk imports for `_beginthreadex`, find `call [IAT]`, recover the `push start` VA, stub that entry with `33 C0 C2 04 00` |
+| CRT broadcast trampoline | import `_Cnd_do_broadcast_at_thread_exit`, find `jmp/call [IAT]`, replace with `C3 90…` |
 
-```text
-discord_game_sdk.dll  →  discord_sdk_skip.dll
+So a rebuild that only slides sections around still works as long as the instruction patterns / import names stay the same. If Ascension rewrites the Discord init block or stops using `_beginthreadex`, the script fails loud instead of silently corrupting random bytes.
+
+```bash
+python3 apply_patch.py --dry-run   # scan only
+python3 apply_patch.py             # backup + patch + install stub
 ```
 
-Same length (`sdk` ↔ `skip`). Extensions loads our stub instead of the real SDK. Keep the real `discord_game_sdk.dll` in the folder anyway.
+### Do **not** touch `_beginthreadex` call sites
 
-### 2) Bail out of Discord init early
+`_beginthreadex` is cdecl. After each `call` there’s already `add esp, 0x18` (one site uses `0x1C`). Nop’ing the call *and* adding another stack cleanup smashes the stack → Extensions fails to finish loading → garbage EIP like `0x79A477F0`.
 
-File offset `0x880F8`:
-
-```text
-was:  8B 75 18      mov esi, [ebp+0x18]
-now:  33 F6 90      xor esi, esi ; nop
-```
-
-Never walks into `DiscordCreate`. CVars (`DiscordFeaturesEnabled "0"`) were not enough.
-
-### 3) Kill the four `_beginthreadex` workers
-
-At each thread-proc RVA, patch the entry to:
-
-```text
-33 C0 C2 04 00      xor eax, eax ; ret 4
-```
-
-| RVA |
-|---|
-| `0x917240` |
-| `0x2C4050` |
-| `0x220960` |
-| `0x0B5130` |
-
-Threads still get created; they return immediately. No work, no CRT death spiral.
-
-### 4) Neutralize the CRT thread-exit trampoline
-
-RVA `0x9C1956` was a jmp to `_Cnd_do_broadcast_at_thread_exit`. Replace with:
-
-```text
-C3 90 90 90 90 90    ret ; nops
-```
-
-### 5) Do **not** touch `_beginthreadex` call sites
-
-`_beginthreadex` is cdecl. After each `call` there’s already `add esp, 0x18` (one site uses `0x1C`). If you nop the call *and* add another stack cleanup, you smash the stack → Extensions fails to finish loading → garbage EIP like `0x79A477F0`.
-
-**Leave the call sites alone.** Patch only the thread-proc bodies + the trampoline above.
+Stub the **thread bodies**, leave the **calls** alone.
 
 ## Apply with the script
 
@@ -108,9 +78,7 @@ With the game closed:
 ```bash
 export GAME="$HOME/Library/Application Support/CrossOver/Bottles/Ascension launcher/drive_c/Program Files/Ascension Launcher/resources/ascension-live"
 
-# backup + patch Extensions, install stub, restore original discord DLL on disk
 python3 apply_patch.py
-
 ./mode.sh try
 ```
 
@@ -123,15 +91,18 @@ SET DiscordFeaturesEnabled "0"
 SET DiscordFeaturesOverlayEnabled "0"
 ```
 
-## Manual checklist (hex)
+## On-disk vs in-memory (honest limits)
 
-1. String `discord_game_sdk.dll` → `discord_sdk_skip.dll`
-2. Offset `0x880F8`: `33 F6 90`
-3. RVAs `917240`, `2C4050`, `220960`, `B5130`: `33 C0 C2 04 00`
-4. RVA `9C1956`: `C3 90 90 90 90 90`
-5. Confirm four `FF 15 0C 55 9F 10` (`call [_beginthreadex]`) still present — not nop’d
+This repo still **patches `Extensions.dll` on disk** and drops a tiny `discord_sdk_skip.dll`. That is the thing that actually ships and works under CrossOver today.
 
-Map RVA → file offset via the PE section table (`.text`). Wrong offset = instant #132.
+It is also the weak spot if Ascension ever adds real client integrity:
+
+- file size / hash of `Extensions.dll` changes
+- a loader stub is an obvious extra module
+
+The “proper” endgame is **in-memory** work: leave the files on disk alone, inject (or load via their existing `dlls.txt` / `libDllLdr` path) a helper that signature-scans the mapped `Extensions.dll` and patches/hooks the same sites in RAM (MinHook/Detours-style). That removes the fake Discord DLL requirement too — you’d hook `DiscordCreate` / the workers at runtime instead.
+
+Not implemented here yet. Signatures in `apply_patch.py` are the reusable part of that path; the injector would use the same finders against process memory.
 
 ## When it breaks again
 
@@ -140,7 +111,8 @@ Map RVA → file offset via the PE section table (`.text`). Wrong offset = insta
 | #132, EIP `79A4…`, Extensions not loaded | call sites / stack smashed | restore backup; don’t touch calls |
 | #132, ucrtbase + Extensions workers | stubs missing / launcher overwrote DLL | re-run `apply_patch.py` |
 | Critical files, no crash | `discord_sdk_skip.dll` missing | `./mode.sh try` |
-| Everything reset after update | new `Extensions.dll` | backup again, patch again |
+| Everything reset after update | new `Extensions.dll` | `python3 apply_patch.py` again (signatures) |
+| `patch failed: … signature not found` | code gen changed | update the signature / import name in `apply_patch.py` |
 
 Crash logs:
 
@@ -181,4 +153,4 @@ discord_stub/
   out/discord_game_sdk_x86.dll
 ```
 
-If your bottle path differs, only `GAME` changes. After a client update, addresses move — same idea: find the import string, Discord init, `_beginthreadex` procs, re-apply.
+If your bottle path differs, only `GAME` changes. After a client update, re-run the script; if signatures miss, the import/code shape changed and the finders need a refresh — not a new table of magic offsets.
